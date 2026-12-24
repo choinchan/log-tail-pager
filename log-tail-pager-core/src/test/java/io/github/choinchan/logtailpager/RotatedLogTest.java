@@ -5,14 +5,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -130,6 +133,60 @@ class RotatedLogTest {
         }
     }
 
+    private void rotate() throws IOException {
+        Files.move(dir.resolve("app.log.1"), dir.resolve("app.log.2"));
+        Files.move(dir.resolve("app.log"), dir.resolve("app.log.1"));
+        Files.writeString(dir.resolve("app.log"), text("fresh", 0, 2));
+    }
+
+    @Test
+    void rotationRightAfterAPageThatEndedAtAFileBoundaryIsNoticed() throws IOException {
+        Files.writeString(dir.resolve("app.log"), text("b", 0, 10));
+        Files.writeString(dir.resolve("app.log.1"), text("a", 0, 5));
+        try (RotatedLog rotated = new RotatedLog(dir.resolve("app.log"))) {
+            Page first = rotated.page(null, 10); // exactly the whole newest file
+            assertThat(first.next().before()).isEqualTo(Cursor.END);
+            assertThat(rotated.page(first.next(), 10).lines()).hasSize(5);
+
+            rotate(); // app.log.1 is now the file we have already read
+            assertThatThrownBy(() -> rotated.page(first.next(), 10))
+                    .isInstanceOfSatisfying(LogChangedException.class,
+                            e -> assertThat(e.reason()).isEqualTo(LogChangedException.Reason.ROTATED));
+        }
+    }
+
+    @Test
+    void rotationInTheMiddleOfOneCallIsNoticed() throws IOException {
+        Files.writeString(dir.resolve("app.log"), text("b", 0, 10));
+        Files.writeString(dir.resolve("app.log.1"), text("a", 0, 5));
+        AtomicInteger looked = new AtomicInteger();
+        Options options = Options.defaults().withNanoClock(() -> { // asked once per line
+            if (looked.incrementAndGet() == 5) {
+                try {
+                    rotate();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
+            return 0;
+        });
+        try (RotatedLog rotated = new RotatedLog(dir.resolve("app.log"), options)) {
+            assertThatThrownBy(() -> rotated.search("nowhere", null, Duration.ofSeconds(9), 5, false))
+                    .isInstanceOf(LogChangedException.class);
+        }
+    }
+
+    @Test
+    void namesThatAreNotRotationNumbersAreLeftOut() throws IOException {
+        Files.writeString(dir.resolve("app.log"), "n0\n");
+        Files.writeString(dir.resolve("app.log.1"), "n1\n");
+        Files.writeString(dir.resolve("app.log.20261224"), "a date, not a number\n");
+        Files.writeString(dir.resolve("app.log.99999999999"), "does not fit an int\n");
+        try (RotatedLog rotated = new RotatedLog(dir.resolve("app.log"))) {
+            assertThat(rotated.files()).containsExactly("app.log", "app.log.1");
+        }
+    }
+
     @Test
     void severalFilesReadAsOneLogNewestFirst() throws IOException {
         String newest = text("c", 0, 30);
@@ -197,12 +254,17 @@ class RotatedLogTest {
     @Test
     void aGzFileReplacedBetweenCallsIsUnpackedAgain() throws IOException {
         Path gz = dir.resolve("app.log.1.gz");
+        Path temp = Files.createDirectory(dir.resolve("scratch"));
         writeGz(gz, "old\n");
-        try (RotatedLog rotated = new RotatedLog(dir.resolve("app.log"))) {
+        try (RotatedLog rotated = new RotatedLog(dir.resolve("app.log"), Options.defaults().withGzTempDir(temp))) {
             assertThat(readAll(rotated, 5)).containsExactly("old");
             writeGz(dir.resolve("tmp.gz"), "brand new and longer\n");
             Files.move(dir.resolve("tmp.gz"), gz, StandardCopyOption.REPLACE_EXISTING);
             assertThat(readAll(rotated, 5)).containsExactly("brand new and longer");
+            assertThat(unpackedCopies(temp)).as("the old copy is not kept").isEqualTo(1);
+            Files.delete(gz);
+            assertThat(readAll(rotated, 5)).isEmpty();
+            assertThat(unpackedCopies(temp)).as("nothing kept for a .gz that is gone").isZero();
         }
     }
 
@@ -211,6 +273,12 @@ class RotatedLogTest {
         Path log = Files.writeString(dir.resolve("app.log"), "a\n");
         try (RotatedLog rotated = new RotatedLog(log)) {
             assertThatThrownBy(() -> rotated.page(null, 0)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    private static long unpackedCopies(Path temp) throws IOException {
+        try (var listing = Files.walk(temp)) {
+            return listing.filter(Files::isRegularFile).count();
         }
     }
 

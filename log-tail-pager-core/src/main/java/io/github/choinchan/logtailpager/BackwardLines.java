@@ -2,10 +2,13 @@ package io.github.choinchan.logtailpager;
 
 import java.io.EOFException;
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
@@ -20,10 +23,13 @@ import java.util.NoSuchElementException;
  * <p>Line breaks are found on bytes. The byte 0x0A never occurs inside a multi-byte UTF-8 character,
  * so a character that straddles a block boundary is never split: text is decoded only after the whole
  * line has been collected.
+ *
+ * <p>The file is opened through {@link FileChannel}, which on Windows still lets the logger rename or delete
+ * it while we read ({@code RandomAccessFile} would block the rotation).
  */
 public final class BackwardLines implements Iterator<LogLine>, AutoCloseable {
 
-    private final RandomAccessFile file;
+    private final FileChannel file;
     private final int blockSize;
     private final int maxLineBytes;
     private long pos;
@@ -41,12 +47,14 @@ public final class BackwardLines implements Iterator<LogLine>, AutoCloseable {
         this.blockSize = blockSize;
         this.maxLineBytes = maxLineBytes;
         try {
-            this.file = new RandomAccessFile(path.toFile(), "r");
-            if (file.length() < end) {
+            this.file = FileChannel.open(path, StandardOpenOption.READ);
+            if (file.size() < end) {
                 file.close();
                 throw new LogChangedException(LogChangedException.Reason.TRUNCATED,
                         "file is shorter than the cursor position");
             }
+        } catch (NoSuchFileException e) {
+            throw Cursor.gone();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -84,8 +92,7 @@ public final class BackwardLines implements Iterator<LogLine>, AutoCloseable {
         pos -= n;
         byte[] buf = new byte[n];
         try {
-            file.seek(pos);
-            file.readFully(buf);
+            Cursor.readFully(file, ByteBuffer.wrap(buf), pos);
         } catch (EOFException e) {
             throw new LogChangedException(LogChangedException.Reason.TRUNCATED, "file got shorter while reading");
         } catch (IOException e) {
@@ -154,15 +161,11 @@ public final class BackwardLines implements Iterator<LogLine>, AutoCloseable {
     private LogLine longLine(long start) {
         try {
             byte[] head = new byte[maxLineBytes + 3];
-            file.seek(start);
-            int got = 0;
-            while (got < head.length) {
-                int r = file.read(head, got, head.length - got);
-                if (r < 0) {
-                    break;
-                }
-                got += r;
+            ByteBuffer into = ByteBuffer.wrap(head);
+            while (into.hasRemaining() && file.read(into, start + into.position()) >= 0) {
+                // keep filling until the buffer is full or the file ends
             }
+            int got = into.position();
             int cut = Math.min(maxLineBytes, got);
             while (cut > 0 && cut < got && (head[cut] & 0xC0) == 0x80) {
                 cut--;

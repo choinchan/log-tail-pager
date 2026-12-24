@@ -22,18 +22,21 @@ import java.util.zip.GZIPInputStream;
  * {@code app.log}, {@code app.log.1}, {@code app.log.2.gz}, ... seen as one log, newest line first.
  *
  * <p>The file list is read again on every call, so a rotation shows up as a {@link LogChangedException}
- * when you come back with an old cursor. {@code .gz} files cannot be read from the end: the first time one
- * is needed it is unpacked into a temporary file (kept until {@link #close()}), then read like any other.
+ * when you come back with an old cursor, and also when it happens between two files of one call.
+ * {@code .gz} files cannot be read from the end: the first time one
+ * is needed it is unpacked into a temporary file, then read like any other. The copy is kept until the {@code .gz}
+ * changes or {@link #close()}.
  */
 public final class RotatedLog implements AutoCloseable {
 
-    private static final Pattern ROTATED = Pattern.compile("\\.(\\d+)(\\.gz)?");
+    private static final Pattern ROTATED = Pattern.compile("\\.(\\d{1,4})(\\.gz)?"); // not dates like .20261224
     private static final int MAX_PAGE = 100_000;
 
     private final Path base;
     private final Options options;
     private final Map<Path, Unpacked> unpacked = new HashMap<>();
     private final List<Path> trash = new ArrayList<>();
+    private int walking;
     private Path tempDir;
 
     public RotatedLog(Path base) {
@@ -202,11 +205,25 @@ public final class RotatedLog implements AutoCloseable {
         }
     }
 
-    private static void deleteQuietly(Path p) {
+    private synchronized void startWalking() {
+        walking++;
+    }
+
+    /** Old unpacked copies may still be read by another call, so they go when the last one is done. */
+    private synchronized void stopWalking() {
+        walking--;
+        if (walking == 0) {
+            unpacked.entrySet().removeIf(e -> !Files.exists(e.getKey()) && trash.add(e.getValue().path()));
+            trash.removeIf(RotatedLog::deleteQuietly);
+        }
+    }
+
+    private static boolean deleteQuietly(Path p) {
         try {
             Files.deleteIfExists(p);
-        } catch (IOException ignored) {
-            // temp leftovers are harmless
+            return true;
+        } catch (IOException e) {
+            return false; // tried again after the next call
         }
     }
 
@@ -218,9 +235,20 @@ public final class RotatedLog implements AutoCloseable {
         private final Map<Integer, Path> plain = new HashMap<>();
         private int index;
         private BackwardLines current;
+        private Cursor head; // what the current file looked like when it was opened
         private LogEntry peeked;
 
         Walk(Cursor from) {
+            startWalking();
+            try {
+                startAt(from);
+            } catch (RuntimeException e) {
+                stopWalking();
+                throw e;
+            }
+        }
+
+        private void startAt(Cursor from) {
             if (from == null) {
                 index = -1; // opened lazily at the end of file 0
                 return;
@@ -229,25 +257,18 @@ public final class RotatedLog implements AutoCloseable {
                 throw new LogChangedException(LogChangedException.Reason.ROTATED, "the cursor's file is gone");
             }
             index = from.file();
-            Path path = plainOf(index);
-            from.verify(path);
-            open(index, from.before() == Cursor.END ? size(path) : from.before());
+            boolean fromEnd = from.before() == Cursor.END;
+            from.verify(fromEnd ? files.get(index).path() : plainOf(index));
+            open(index, fromEnd ? Cursor.size(plainOf(index)) : from.before());
         }
 
         private Path plainOf(int i) {
             return plain.computeIfAbsent(i, k -> readable(files.get(k)));
         }
 
-        private long size(Path p) {
-            try {
-                return Files.size(p);
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
-        }
-
         private void open(int i, long end) {
             index = i;
+            head = Cursor.atEndOf(i, files.get(i).path());
             current = new BackwardLines(plainOf(i), end, options.blockSize(), options.maxLineBytes());
         }
 
@@ -270,7 +291,12 @@ public final class RotatedLog implements AutoCloseable {
                 if (nextIndex >= files.size()) {
                     return false;
                 }
-                open(nextIndex, size(plainOf(nextIndex)));
+                Cursor left = head;
+                open(nextIndex, Cursor.size(plainOf(nextIndex)));
+                if (left != null) {
+                    // rotated since we opened the file we just finished? then "the next file" is that same file again
+                    left.verify(files.get(left.file()).path());
+                }
             }
         }
 
@@ -290,7 +316,7 @@ public final class RotatedLog implements AutoCloseable {
                 return Cursor.at(last.file(), last.offset(), plainOf(last.file()));
             }
             int older = last.file() + 1;
-            return older < files.size() ? new Cursor(older, Cursor.END, 0, 0) : null;
+            return older < files.size() ? Cursor.atEndOf(older, files.get(older).path()) : null;
         }
 
         @Override
@@ -298,6 +324,7 @@ public final class RotatedLog implements AutoCloseable {
             if (current != null) {
                 current.close();
             }
+            stopWalking();
         }
     }
 }

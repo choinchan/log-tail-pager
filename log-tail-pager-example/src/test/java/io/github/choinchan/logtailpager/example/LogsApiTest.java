@@ -148,6 +148,7 @@ class LogsApiTest {
         mvc.perform(get("/logs?size=abc")).andExpect(status().isBadRequest());
         mvc.perform(get("/logs?before=not-a-cursor")).andExpect(status().isBadRequest());
         mvc.perform(get("/logs?before=../../etc")).andExpect(status().isBadRequest());
+        mvc.perform(get("/logs?before=0.10.2147483647.0")).andExpect(status().isBadRequest());
         mvc.perform(get("/logs/search")).andExpect(status().isBadRequest());
         mvc.perform(get("/logs/search?q=")).andExpect(status().isBadRequest());
 

@@ -16,6 +16,14 @@ class CursorTest {
         assertThat(Cursor.parse(end.encode())).isEqualTo(end);
     }
 
+    /** The length says how many bytes to read into memory, and the cursor comes from a URL. */
+    @Test
+    void aCheckLengthWeWouldNeverWriteIsRefusedBeforeAnyMemoryIsTaken() {
+        for (String bad : new String[] {"0.10.2147483647.0", "0.5000000000.2147483647.0", "0.-1.257.0", "0.10.0.0", "0.9000.10.0"}) {
+            assertThatThrownBy(() -> Cursor.parse(bad)).as(bad).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
     @Test
     void garbageIsRefused() {
         for (String bad : new String[] {"", "1", "a.b.c.d", "1.2.3", "1.2.3.4.5", "-1.5.0.0", "0.-5.0.0", "0.5.-1.0", "../x"}) {

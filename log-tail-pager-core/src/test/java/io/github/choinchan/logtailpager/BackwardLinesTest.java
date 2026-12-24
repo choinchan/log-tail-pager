@@ -140,6 +140,20 @@ class BackwardLinesTest {
                         e -> assertThat(e.reason()).isEqualTo(LogChangedException.Reason.TRUNCATED));
     }
 
+    /** Windows refuses this rename while a RandomAccessFile is open, which would stop the logger from rotating. */
+    @Test
+    void theFileCanBeRenamedWhileItIsBeingRead() throws IOException {
+        Path file = Files.writeString(dir.resolve("r.log"), "a\nb\nc\n");
+        try (BackwardLines lines = new BackwardLines(file, 6, 2, 1024)) {
+            assertThat(lines.next().text()).isEqualTo("c");
+            Files.move(file, dir.resolve("r.log.1"));
+            Files.writeString(file, "new\n");
+            assertThat(lines.next().text()).isEqualTo("b");
+            assertThat(lines.next().text()).isEqualTo("a");
+            assertThat(lines.hasNext()).isFalse();
+        }
+    }
+
     @Test
     void bytesAppendedAfterOpeningDoNotChangeWhatIsRead() throws IOException {
         byte[] bytes = "a\nb\nc\n".getBytes(StandardCharsets.UTF_8);
