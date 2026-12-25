@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -13,6 +15,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -26,9 +29,13 @@ import java.util.zip.GZIPInputStream;
  * {@code .gz} files cannot be read from the end: the first time one
  * is needed it is unpacked into a temporary file, then read like any other. The copy is kept until the {@code .gz}
  * changes or {@link #close()}.
+ *
+ * <p>Logs through {@link System.Logger}, so there is still no dependency. File names, sizes and positions only:
+ * never a line of the log or the search text.
  */
 public final class RotatedLog implements AutoCloseable {
 
+    private static final Logger LOG = System.getLogger(RotatedLog.class.getName());
     private static final Pattern ROTATED = Pattern.compile("\\.(\\d{1,4})(\\.gz)?"); // not dates like .20261224
     private static final int MAX_PAGE = 100_000;
 
@@ -53,6 +60,10 @@ public final class RotatedLog implements AutoCloseable {
         if (size < 1 || size > MAX_PAGE) {
             throw new IllegalArgumentException("size must be 1.." + MAX_PAGE);
         }
+        return logProblem("page", before, () -> readPage(before, size));
+    }
+
+    private Page readPage(Cursor before, int size) {
         try (Walk walk = new Walk(before)) {
             List<LogEntry> lines = new ArrayList<>();
             while (lines.size() < size && walk.hasNext()) {
@@ -77,6 +88,10 @@ public final class RotatedLog implements AutoCloseable {
         if (maxMatches < 1) {
             throw new IllegalArgumentException("maxMatches must be at least 1");
         }
+        return logProblem("search", before, () -> look(query, before, limit, maxMatches, ignoreCase));
+    }
+
+    private SearchResult look(String query, Cursor before, Duration limit, int maxMatches, boolean ignoreCase) {
         long deadline = options.nanoClock().getAsLong() + limit.toNanos();
         List<SearchResult.Match> matches = new ArrayList<>();
         long scanned = 0;
@@ -98,6 +113,22 @@ public final class RotatedLog implements AutoCloseable {
         return new SearchResult(matches, null, scanned, false);
     }
 
+    private <T> T logProblem(String action, Cursor before, Supplier<T> call) {
+        try {
+            return call.get();
+        } catch (LogChangedException e) {
+            LOG.log(Level.INFO, () -> "log changed under a reader, cursor refused action=" + action + " log=" + base
+                    + " reason=" + e.reason() + " detail=\"" + e.getMessage() + "\" cursor="
+                    + (before == null ? "none" : "file " + before.file() + " byte " + before.before()));
+            throw e;
+        } catch (UncheckedIOException e) {
+            // the operating system's text: a path and a reason, never log content
+            LOG.log(Level.WARNING, "log read failed action=" + action + " log=" + base + " error="
+                    + e.getCause().getClass().getName() + " detail=\"" + e.getCause().getMessage() + "\"");
+            throw e;
+        }
+    }
+
     /** File names in reading order (newest first), as of now. */
     public List<String> files() {
         return sources().stream().map(Source::name).toList();
@@ -112,7 +143,9 @@ public final class RotatedLog implements AutoCloseable {
         trash.forEach(RotatedLog::deleteQuietly);
         trash.clear();
         if (tempDir != null) {
-            deleteQuietly(tempDir);
+            if (!deleteQuietly(tempDir)) {
+                LOG.log(Level.WARNING, "unpacked copies left on disk dir=" + tempDir + ": delete them by hand");
+            }
             tempDir = null;
         }
     }
@@ -187,6 +220,7 @@ public final class RotatedLog implements AutoCloseable {
     }
 
     private void unpack(Path gz, Path target) throws IOException {
+        long start = System.nanoTime();
         long total = 0;
         byte[] buf = new byte[64 * 1024];
         try (InputStream in = new GZIPInputStream(Files.newInputStream(gz), 64 * 1024);
@@ -200,9 +234,15 @@ public final class RotatedLog implements AutoCloseable {
                 out.write(buf, 0, n);
             }
         } catch (RuntimeException | IOException e) {
+            LOG.log(Level.WARNING, "unpack failed file=" + gz + " unpackedBytes=" + total + " limit="
+                    + options.maxGzBytes() + " error=" + e.getClass().getName() + " detail=\"" + e.getMessage()
+                    + "\": every call that reaches this file fails");
             Files.deleteIfExists(target);
             throw e;
         }
+        // other calls on this log wait while a file is unpacked
+        LOG.log(Level.INFO, "unpacked file=" + gz + " bytes=" + total + " tookMs="
+                + (System.nanoTime() - start) / 1_000_000);
     }
 
     private synchronized void startWalking() {

@@ -7,6 +7,8 @@ import io.github.choinchan.logtailpager.RotatedLog;
 import io.github.choinchan.logtailpager.SearchResult;
 import java.time.Duration;
 import java.util.List;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -17,6 +19,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/logs")
 class LogsController {
 
+    private static final Logger LOG = LoggerFactory.getLogger(LogsController.class);
     private static final int MAX_SIZE = 1000;
 
     private final LogFiles files;
@@ -70,6 +73,10 @@ class LogsController {
             throw new IllegalArgumentException("max must be 1.." + MAX_SIZE);
         }
         SearchResult result = log.search(q, cursor(before), searchLimit, max, ignoreCase);
+        if (result.timedOut()) {
+            LOG.info("log search stopped by time limit limit={} linesScanned={} matches={}", searchLimit,
+                    result.linesScanned(), result.matches().size());
+        }
         return new SearchBody(
                 result.matches().stream().map(m -> new Hit(Line.of(m.entry()), m.snippet())).toList(),
                 encode(result.next()), result.linesScanned(), result.timedOut());
