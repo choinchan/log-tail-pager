@@ -170,4 +170,26 @@ class SearchTest {
                     .isInstanceOf(LogChangedException.class);
         }
     }
+
+    @Test
+    void rotationDuringASearchInsideOneFileIsNoticedInsteadOfHandingBackAWrongCursor() {
+        AtomicLong calls = new AtomicLong();
+        Options rotateOnThirdLook = Options.defaults().withNanoClock(() -> {
+            if (calls.incrementAndGet() == 3) {
+                try {
+                    Files.move(log, dir.resolve("app.log.1"), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    Files.writeString(log, "new file, longer than the old position\n".repeat(2000));
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+            return calls.get();
+        });
+        try (RotatedLog rotated = new RotatedLog(log, rotateOnThirdLook)) {
+            assertThatThrownBy(() -> {
+                SearchResult first = rotated.search("Timeout", null, Duration.ofHours(1), 2, false);
+                rotated.search("Timeout", first.next(), Duration.ofHours(1), 2, false);
+            }).isInstanceOf(LogChangedException.class);
+        }
+    }
 }
