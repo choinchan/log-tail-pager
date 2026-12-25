@@ -312,11 +312,19 @@ public final class RotatedLog implements AutoCloseable {
 
         /** Where to continue after {@code last}: before it, or at the end of the next older file. */
         Cursor cursorBefore(LogEntry last) {
-            if (last.offset() > 0) {
-                return Cursor.at(last.file(), last.offset(), plainOf(last.file()));
-            }
             int older = last.file() + 1;
-            return older < files.size() ? Cursor.atEndOf(older, files.get(older).path()) : null;
+            Cursor next;
+            if (last.offset() > 0) {
+                next = Cursor.at(last.file(), last.offset(), plainOf(last.file()));
+            } else {
+                next = older < files.size() ? Cursor.atEndOf(older, files.get(older).path()) : null;
+            }
+            // The checksum above was read by file name. If the log was rotated while this call was reading, that name
+            // is another file by now and the cursor would fit the wrong one.
+            if (next != null && head != null) {
+                head.verify(files.get(head.file()).path());
+            }
+            return next;
         }
 
         @Override
